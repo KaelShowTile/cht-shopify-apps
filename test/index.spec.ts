@@ -10,6 +10,11 @@ import { encryptValue, hmacSha256Base64 } from "../src/lib/crypto";
 import { ensureSchema, getRecentWebhookLogs, getSettings, setSettings } from "../src/lib/db";
 import { APP_SECRET_KEYS, APP_SETTING_ID } from "../src/lib/shopify";
 import { DISTANCE_SECRET_KEYS, DISTANCE_SETTING_ID } from "../src/features/distance-calculation";
+import {
+	classifyFirstVisitSource,
+	computeOrderNetSubtotalExTax,
+	type OrderReportPageResponse,
+} from "../src/features/order-source-report";
 import type { AppBindings } from "../src/types";
 
 const testEnv = env as AppBindings;
@@ -76,6 +81,7 @@ describe("CHT Shopify Apps Worker", () => {
 		const html = await okRes.text();
 		expect(html).toContain("App Settings");
 		expect(html).toContain("Distance Calculation");
+		expect(html).toContain("Order Source Report");
 	});
 
 	it("encrypts client_secret in D1 and preserves it when left blank on subsequent saves", async () => {
@@ -438,5 +444,205 @@ describe("CHT Shopify Apps Worker", () => {
 		const okHtml = await okRes.text();
 		expect(okHtml).not.toContain("Decryption failed");
 		expect(okHtml).toContain("Saved (••••••••sion)");
+	});
+
+	it("calculates net ex-tax/ex-shipping amounts and classifies firstVisit sources accurately", () => {
+		// Tax-exclusive store
+		expect(
+			computeOrderNetSubtotalExTax({
+				id: "1",
+				name: "#1",
+				createdAt: "2026-11-01T00:00:00Z",
+				taxesIncluded: false,
+				currentSubtotalPriceSet: { shopMoney: { amount: "80.00", currencyCode: "USD" } },
+				currentShippingPriceSet: { shopMoney: { amount: "10.00" } },
+				currentTotalTaxSet: { shopMoney: { amount: "8.00" } },
+			})
+		).toBe(80);
+
+		// Tax-inclusive AU GST (10%): $110 product incl GST + $11 shipping incl GST -> $100 net product
+		expect(
+			computeOrderNetSubtotalExTax({
+				id: "2",
+				name: "#2",
+				createdAt: "2026-11-01T00:00:00Z",
+				taxesIncluded: true,
+				currentSubtotalPriceSet: { shopMoney: { amount: "110.00", currencyCode: "AUD" } },
+				currentShippingPriceSet: { shopMoney: { amount: "11.00" } },
+				currentTotalTaxSet: { shopMoney: { amount: "11.00" } },
+				shippingLines: { nodes: [{ taxLines: [{ rate: 0.1 }] }] },
+			})
+		).toBe(100);
+
+		// Partial refund on AU GST order: $55 product remaining + $11 shipping -> $50 net product
+		expect(
+			computeOrderNetSubtotalExTax({
+				id: "3",
+				name: "#3",
+				createdAt: "2026-11-01T00:00:00Z",
+				taxesIncluded: true,
+				currentSubtotalPriceSet: { shopMoney: { amount: "55.00", currencyCode: "AUD" } },
+				currentShippingPriceSet: { shopMoney: { amount: "11.00" } },
+				currentTotalTaxSet: { shopMoney: { amount: "6.00" } },
+				shippingLines: { nodes: [{ taxLines: [{ rate: 0.1 }] }] },
+			})
+		).toBe(50);
+
+		expect(
+			classifyFirstVisitSource({
+				source: "Google",
+				sourceType: "SEO",
+				landingPage: "https://shop.example.com/products/widget?gclid=CjwKCAiA123",
+			}).category
+		).toBe("Google Ads");
+
+		expect(
+			classifyFirstVisitSource({
+				source: "Google",
+				sourceType: "SEO",
+				referrerUrl: "https://www.google.com.au/",
+			}).category
+		).toBe("Organic Search");
+
+		expect(
+			classifyFirstVisitSource({
+				source: "Facebook",
+				sourceType: "AD",
+				utmParameters: { source: "facebook", medium: "paid_social", campaign: "spring" },
+			}).category
+		).toBe("Meta Ads");
+
+		expect(classifyFirstVisitSource(null).category).toBe("Direct / Unknown");
+	});
+
+	it("serves Order Source Report page and paginated API with auth protection", async () => {
+		// Unauthenticated API returns 401 JSON
+		const unauthApi = await callWorker(
+			new Request(
+				"https://app.example.com/api/order-source-report/page?start=2026-11-01&end=2026-11-30&statuses=paid"
+			)
+		);
+		expect(unauthApi.status).toBe(401);
+
+		await setSettings(
+			testEnv.DB,
+			APP_SETTING_ID,
+			{
+				shop_domain: "demo-store.myshopify.com",
+				client_id: "demo_client_id",
+				client_secret: "shpss_secret",
+				access_token: "shpca_valid_token",
+				access_token_expires_at: String(Date.now() + 3600_000),
+			},
+			APP_SECRET_KEYS,
+			testEnv.ENCRYPTION_KEY
+		);
+
+		const cookie = await makeAdminCookie();
+		const pageHtmlRes = await callWorker(
+			new Request("https://app.example.com/features/order-source-report", {
+				headers: { Cookie: cookie },
+			})
+		);
+		expect(pageHtmlRes.status).toBe(200);
+		const html = await pageHtmlRes.text();
+		expect(html).toContain("Order Source Report");
+		expect(html).toContain("chart.js");
+
+		let capturedQuery = "";
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url === "https://demo-store.myshopify.com/admin/api/2026-04/graphql.json") {
+				const body = JSON.parse(String(init?.body || "{}")) as {
+					variables?: { query?: string };
+				};
+				capturedQuery = body.variables?.query || "";
+				return Response.json({
+					data: {
+						orders: {
+							nodes: [
+								{
+									id: "gid://shopify/Order/101",
+									name: "#2001",
+									createdAt: "2026-11-10T02:00:00Z",
+									displayFinancialStatus: "PAID",
+									taxesIncluded: true,
+									currentSubtotalPriceSet: {
+										shopMoney: { amount: "220.00", currencyCode: "AUD" },
+									},
+									currentShippingPriceSet: { shopMoney: { amount: "11.00" } },
+									currentTotalTaxSet: { shopMoney: { amount: "21.00" } },
+									shippingLines: { nodes: [{ taxLines: [{ rate: 0.1 }] }] },
+									shippingAddress: {
+										city: "north sydney",
+										province: "New South Wales",
+										provinceCode: "NSW",
+										countryCodeV2: "AU",
+									},
+									customerJourneySummary: {
+										firstVisit: {
+											source: "Google",
+											sourceType: "AD",
+											landingPage: "https://demo-store.myshopify.com/?gclid=abc123",
+											utmParameters: { source: "google", medium: "cpc", campaign: "brand" },
+										},
+									},
+								},
+								{
+									id: "gid://shopify/Order/102",
+									name: "#2002",
+									createdAt: "2026-11-11T05:00:00Z",
+									displayFinancialStatus: "PARTIALLY_REFUNDED",
+									taxesIncluded: true,
+									currentSubtotalPriceSet: {
+										shopMoney: { amount: "55.00", currencyCode: "AUD" },
+									},
+									currentShippingPriceSet: { shopMoney: { amount: "0.00" } },
+									currentTotalTaxSet: { shopMoney: { amount: "5.00" } },
+									shippingLines: { nodes: [] },
+									shippingAddress: null,
+									customerJourneySummary: {
+										firstVisit: null,
+									},
+								},
+							],
+							pageInfo: {
+								hasNextPage: false,
+								endCursor: null,
+							},
+						},
+					},
+				});
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		});
+
+		const apiRes = await callWorker(
+			new Request(
+				"https://app.example.com/api/order-source-report/page?start=2026-11-01&end=2026-11-30&statuses=paid,partially_refunded&tzOffset=-660",
+				{ headers: { Cookie: cookie } }
+			)
+		);
+		expect(apiRes.status).toBe(200);
+		expect(capturedQuery).toContain("(financial_status:paid OR financial_status:partially_refunded)");
+
+		const data = (await apiRes.json()) as OrderReportPageResponse;
+		expect(data.hasNextPage).toBe(false);
+		expect(data.currencyCode).toBe("AUD");
+		expect(data.orders).toHaveLength(2);
+		expect(data.orders[0]).toMatchObject({
+			name: "#2001",
+			netAmount: 200,
+			suburb: "North Sydney",
+			state: "NSW",
+			source: "Google Ads",
+		});
+		expect(data.orders[1]).toMatchObject({
+			name: "#2002",
+			netAmount: 50,
+			suburb: "No Shipping Address",
+			state: "No Shipping Address",
+			source: "Direct / Unknown",
+		});
 	});
 });

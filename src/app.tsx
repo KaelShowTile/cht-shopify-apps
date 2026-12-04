@@ -41,11 +41,16 @@ import {
 	processOrderDistanceEvent,
 	runManualOrderDistanceCalculation,
 } from "./features/distance-calculation";
+import {
+	fetchOrderSourceReportPage,
+	sanitizeFinancialStatuses,
+} from "./features/order-source-report";
 import { FEATURES } from "./features/registry";
 import { LoginPage } from "./views/LoginPage";
 import { DashboardPage, type FeatureStatusSummary } from "./views/DashboardPage";
 import { AppSettingsPage } from "./views/AppSettingsPage";
 import { DistanceSettingsPage } from "./views/DistanceSettingsPage";
+import { OrderSourceReportPage } from "./views/OrderSourceReportPage";
 import type { HonoAppEnv, ShopifyOrderWebhookPayload } from "./types";
 
 function redirectWithFlash(
@@ -212,6 +217,7 @@ app.post("/webhooks/shopify/orders", async (c) => {
 // ---------- Protected Admin Dashboard & Feature Routes ----------
 app.use("/", requireAuth);
 app.use("/features/*", requireAuth);
+app.use("/api/*", requireAuth);
 
 app.get("/", async (c) => {
 	const user = c.get("user");
@@ -239,6 +245,9 @@ app.get("/", async (c) => {
 			: distanceConfigured
 				? { label: "Active", tone: "success" }
 				: { label: "Needs Setup", tone: "warn" },
+		order_source_report: appConfigured
+			? { label: "Ready", tone: "success" }
+			: { label: "Needs App Setup", tone: "warn" },
 	};
 
 	return c.html(
@@ -507,5 +516,52 @@ app.post("/features/distance-calculation/test-order", async (c) => {
 	} catch (error) {
 		const msg = error instanceof Error ? error.message : String(error);
 		return c.redirect(redirectWithFlash("/features/distance-calculation", "error", msg));
+	}
+});
+
+// ---------- Feature 3: Order Source Report ----------
+app.get("/features/order-source-report", async (c) => {
+	const user = c.get("user");
+	const appSettings = await getAppSettings(c.env);
+	const appConfigured = Boolean(
+		appSettings.shop_domain && appSettings.client_id && appSettings.client_secret
+	);
+
+	return c.html(
+		<OrderSourceReportPage
+			user={user}
+			appConfigured={appConfigured}
+			shopDomain={appSettings.shop_domain}
+		/>
+	);
+});
+
+app.get("/api/order-source-report/page", async (c) => {
+	const startDate = (c.req.query("start") || "").trim();
+	const endDate = (c.req.query("end") || "").trim();
+	const rawStatuses = (c.req.query("statuses") || "").split(",");
+	const statuses = sanitizeFinancialStatuses(rawStatuses);
+	const cursor = c.req.query("cursor") || null;
+	const tzOffsetRaw = Number(c.req.query("tzOffset") || "0");
+
+	if (!startDate || !endDate) {
+		return c.json({ error: "start and end query parameters are required (YYYY-MM-DD)." }, 400);
+	}
+	if (statuses.length === 0) {
+		return c.json({ error: "Please select at least one valid payment status." }, 400);
+	}
+
+	try {
+		const page = await fetchOrderSourceReportPage(c.env, {
+			startDate,
+			endDate,
+			statuses,
+			tzOffsetMinutes: Number.isFinite(tzOffsetRaw) ? tzOffsetRaw : 0,
+			cursor,
+		});
+		return c.json(page);
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 500);
 	}
 });

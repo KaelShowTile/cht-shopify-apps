@@ -21,4 +21,14 @@ export const FEATURES: FeatureDefinition[] = [
 		icon: "route",
 		accent: "#059669",
 	},
+	{
+		id: "order_source_report",
+		title: "Order Source Report",
+		subtitle: "Sales Analytics",
+		description:
+			"Analyze orders by date range and payment status with pie charts for delivery region (Suburb / State) and customer first-visit source.",
+		href: "/features/order-source-report",
+		icon: "pie",
+		accent: "#7c3aed",
+	},
 ];
