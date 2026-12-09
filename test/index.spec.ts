@@ -9,7 +9,11 @@ import { signSessionToken } from "../src/lib/auth";
 import { encryptValue, hmacSha256Base64 } from "../src/lib/crypto";
 import { ensureSchema, getRecentWebhookLogs, getSettings, setSettings } from "../src/lib/db";
 import { APP_SECRET_KEYS, APP_SETTING_ID } from "../src/lib/shopify";
-import { DISTANCE_SECRET_KEYS, DISTANCE_SETTING_ID } from "../src/features/distance-calculation";
+import {
+	DISTANCE_SECRET_KEYS,
+	DISTANCE_SETTING_ID,
+	type DistanceExportPageResponse,
+} from "../src/features/distance-calculation";
 import {
 	classifyFirstVisitSource,
 	computeOrderNetSubtotalExTax,
@@ -644,5 +648,121 @@ describe("CHT Shopify Apps Worker", () => {
 			state: "No Shipping Address",
 			source: "Direct / Unknown",
 		});
+	});
+
+	it("exports distance orders page with configured metafield or fallback custom.shipping_distance", async () => {
+		const unauthRes = await callWorker(
+			new Request(
+				"https://app.example.com/api/distance-calculation/export-page?start=2026-11-01&end=2026-11-30&statuses=paid"
+			)
+		);
+		expect(unauthRes.status).toBe(401);
+
+		await setSettings(
+			testEnv.DB,
+			APP_SETTING_ID,
+			{
+				shop_domain: "demo-store.myshopify.com",
+				client_id: "demo_client_id",
+				client_secret: "shpss_secret",
+				access_token: "shpca_valid_token",
+				access_token_expires_at: String(Date.now() + 3600_000),
+			},
+			APP_SECRET_KEYS,
+			testEnv.ENCRYPTION_KEY
+		);
+
+		const cookie = await makeAdminCookie();
+		const seenVariables: Array<{ mfNamespace?: string; mfKey?: string }> = [];
+
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url === "https://demo-store.myshopify.com/admin/api/2026-04/graphql.json") {
+				const body = JSON.parse(String(init?.body || "{}")) as {
+					variables?: { mfNamespace?: string; mfKey?: string };
+				};
+				seenVariables.push({
+					mfNamespace: body.variables?.mfNamespace,
+					mfKey: body.variables?.mfKey,
+				});
+				return Response.json({
+					data: {
+						orders: {
+							nodes: [
+								{
+									id: "gid://shopify/Order/9000123",
+									name: "#3001",
+									createdAt: "2026-11-15T01:00:00Z",
+									displayFinancialStatus: "PAID",
+									taxesIncluded: true,
+									currentSubtotalPriceSet: {
+										shopMoney: { amount: "165.00", currencyCode: "AUD" },
+									},
+									currentShippingPriceSet: { shopMoney: { amount: "11.00" } },
+									currentTotalTaxSet: { shopMoney: { amount: "16.00" } },
+									shippingLines: { nodes: [{ taxLines: [{ rate: 0.1 }] }] },
+									shippingAddress: {
+										address1: "10 George St",
+										city: "Sydney",
+										provinceCode: "NSW",
+										zip: "2000",
+										country: "Australia",
+									},
+									metafield: { value: "12850" },
+								},
+							],
+							pageInfo: { hasNextPage: false, endCursor: null },
+						},
+					},
+				});
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		});
+
+		// 1) Without configured distance metafield -> falls back to custom.shipping_distance
+		const fallbackRes = await callWorker(
+			new Request(
+				"https://app.example.com/api/distance-calculation/export-page?start=2026-11-01&end=2026-11-30&statuses=paid,partially_refunded&tzOffset=-660",
+				{ headers: { Cookie: cookie } }
+			)
+		);
+		expect(fallbackRes.status).toBe(200);
+		const fallbackData = (await fallbackRes.json()) as DistanceExportPageResponse;
+		expect(fallbackData.metafieldTarget).toBe("custom.shipping_distance");
+		expect(seenVariables[0]).toEqual({ mfNamespace: "custom", mfKey: "shipping_distance" });
+		expect(fallbackData.orders).toEqual([
+			{
+				orderId: "9000123",
+				orderName: "#3001",
+				createdAt: "2026-11-15T01:00:00Z",
+				financialStatus: "paid",
+				netAmount: 150,
+				currencyCode: "AUD",
+				shippingAddress: "10 George St, Sydney, NSW, 2000, Australia",
+				distanceValue: "12850",
+			},
+		]);
+
+		// 2) With configured distance metafield -> queries configured namespace & key
+		await setSettings(
+			testEnv.DB,
+			DISTANCE_SETTING_ID,
+			{
+				metafield_namespace: "logistics",
+				metafield_key: "road_distance_m",
+			},
+			DISTANCE_SECRET_KEYS,
+			testEnv.ENCRYPTION_KEY
+		);
+		const configuredRes = await callWorker(
+			new Request(
+				"https://app.example.com/api/distance-calculation/export-page?start=2026-11-01&end=2026-11-30&statuses=paid",
+				{ headers: { Cookie: cookie } }
+			)
+		);
+		expect(configuredRes.status).toBe(200);
+		const configuredData = (await configuredRes.json()) as DistanceExportPageResponse;
+		expect(configuredData.metafieldTarget).toBe("logistics.road_distance_m");
+		expect(seenVariables[1]).toEqual({ mfNamespace: "logistics", mfKey: "road_distance_m" });
 	});
 });

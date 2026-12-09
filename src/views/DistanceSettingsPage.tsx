@@ -1,13 +1,19 @@
 import type { FC } from "hono/jsx";
 import { Layout } from "./Layout";
 import { maskSecret } from "../lib/crypto";
-import type { DistanceSettingsData } from "../features/distance-calculation";
+import {
+	DEFAULT_DISTANCE_METAFIELD_KEY,
+	DEFAULT_DISTANCE_METAFIELD_NAMESPACE,
+	type DistanceSettingsData,
+} from "../features/distance-calculation";
+import { FINANCIAL_STATUS_OPTIONS } from "../features/order-source-report";
 import type { WebhookSubscriptionInfo } from "../lib/shopify";
 import type { SessionUser, WebhookLogRow } from "../types";
 
 interface DistanceSettingsPageProps {
 	user: SessionUser;
 	settings: DistanceSettingsData;
+	appConfigured: boolean;
 	keyFingerprint: string;
 	webhookEndpointUrl: string;
 	webhooks: WebhookSubscriptionInfo[];
@@ -17,9 +23,308 @@ interface DistanceSettingsPageProps {
 	flashError?: string;
 }
 
+const exportStyles = `
+.export-filter-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+	gap: 14px;
+	margin-bottom: 14px;
+}
+.preset-row {
+	display: flex;
+	gap: 8px;
+	flex-wrap: wrap;
+	margin-bottom: 14px;
+}
+.pill-btn {
+	background: #f3f4f6;
+	border: 1px solid var(--border);
+	color: var(--text);
+	border-radius: 999px;
+	padding: 5px 12px;
+	font-size: 12.5px;
+	font-weight: 500;
+	cursor: pointer;
+}
+.pill-btn:hover { background: #e5e7eb; }
+.status-grid {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 6px;
+}
+.status-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 11px;
+	border: 1px solid #d1d5db;
+	border-radius: 8px;
+	background: #fff;
+	font-size: 13px;
+	font-weight: 500;
+	cursor: pointer;
+	user-select: none;
+}
+.status-chip input {
+	margin: 0;
+	accent-color: #059669;
+	width: 15px;
+	height: 15px;
+}
+.status-chip:has(input:checked) {
+	background: #ecfdf5;
+	border-color: #10b981;
+	color: #065f46;
+}
+.progress-box {
+	display: none;
+	margin-top: 14px;
+	padding: 12px 14px;
+	background: #f9fafb;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+.progress-bar-track {
+	height: 7px;
+	background: #e5e7eb;
+	border-radius: 999px;
+	overflow: hidden;
+	margin-top: 8px;
+}
+.progress-bar-fill {
+	height: 100%;
+	width: 35%;
+	background: linear-gradient(90deg, #059669, #2563eb);
+	border-radius: 999px;
+	animation: dist-pulse 1.3s ease-in-out infinite;
+}
+@keyframes dist-pulse {
+	0% { transform: translateX(-80%); width: 40%; }
+	50% { transform: translateX(90%); width: 55%; }
+	100% { transform: translateX(260%); width: 40%; }
+}
+`;
+
+const exportScript = `
+(function () {
+	const formEl = document.getElementById("distance-export-form");
+	if (!formEl) return;
+
+	const startEl = document.getElementById("export_start_date");
+	const endEl = document.getElementById("export_end_date");
+	const exportBtn = document.getElementById("distance-export-btn");
+	const cancelBtn = document.getElementById("distance-export-cancel");
+	const progressBox = document.getElementById("distance-export-progress");
+	const progressText = document.getElementById("distance-export-progress-text");
+	const statusMsgEl = document.getElementById("distance-export-status");
+
+	let abortController = null;
+
+	function toLocalDateStr(d) {
+		const y = d.getFullYear();
+		const m = String(d.getMonth() + 1).padStart(2, "0");
+		const day = String(d.getDate()).padStart(2, "0");
+		return y + "-" + m + "-" + day;
+	}
+
+	function applyPreset(preset) {
+		const now = new Date();
+		let start = new Date(now);
+		let end = new Date(now);
+		if (preset === "7d") {
+			start.setDate(now.getDate() - 6);
+		} else if (preset === "30d") {
+			start.setDate(now.getDate() - 29);
+		} else if (preset === "90d") {
+			start.setDate(now.getDate() - 89);
+		} else if (preset === "this_month") {
+			start = new Date(now.getFullYear(), now.getMonth(), 1);
+		} else if (preset === "last_month") {
+			start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+			end = new Date(now.getFullYear(), now.getMonth(), 0);
+		}
+		startEl.value = toLocalDateStr(start);
+		endEl.value = toLocalDateStr(end);
+	}
+
+	applyPreset("30d");
+
+	document.querySelectorAll("[data-export-preset]").forEach((btn) => {
+		btn.addEventListener("click", () => applyPreset(btn.getAttribute("data-export-preset")));
+	});
+
+	document.getElementById("export-select-all").addEventListener("click", () => {
+		formEl.querySelectorAll('input[name="export_status"]').forEach((el) => { el.checked = true; });
+	});
+	document.getElementById("export-clear-all").addEventListener("click", () => {
+		formEl.querySelectorAll('input[name="export_status"]').forEach((el) => { el.checked = false; });
+	});
+
+	function showStatus(kind, msg) {
+		statusMsgEl.className = "alert alert-" + kind;
+		statusMsgEl.textContent = msg;
+		statusMsgEl.style.display = "block";
+	}
+
+	function hideStatus() {
+		statusMsgEl.style.display = "none";
+		statusMsgEl.textContent = "";
+	}
+
+	function downloadCsv(orders, metafieldTarget, startDate, endDate) {
+		const esc = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+		const header = [
+			"Order ID",
+			"Order Name",
+			"Created At",
+			"Financial Status",
+			"Net Amount (Ex Tax & Shipping)",
+			"Currency",
+			"Shipping Address",
+			metafieldTarget
+		];
+		const lines = [header.map(esc).join(",")];
+		for (const o of orders) {
+			lines.push(
+				[
+					o.orderId,
+					o.orderName,
+					o.createdAt,
+					o.financialStatus,
+					Number(o.netAmount || 0).toFixed(2),
+					o.currencyCode || "",
+					o.shippingAddress || "",
+					o.distanceValue ?? ""
+				]
+					.map(esc)
+					.join(",")
+			);
+		}
+		// UTF-8 BOM for Excel compatibility
+		const blob = new Blob(["\\uFEFF" + lines.join("\\n")], { type: "text/csv;charset=utf-8;" });
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = "distance-orders-" + startDate + "-to-" + endDate + ".csv";
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+		URL.revokeObjectURL(url);
+	}
+
+	cancelBtn.addEventListener("click", () => {
+		if (abortController) abortController.abort();
+	});
+
+	formEl.addEventListener("submit", async (e) => {
+		e.preventDefault();
+		hideStatus();
+
+		const startDate = startEl.value;
+		const endDate = endEl.value;
+		const statuses = Array.from(formEl.querySelectorAll('input[name="export_status"]:checked')).map(
+			(el) => el.value
+		);
+
+		if (!startDate || !endDate) {
+			showStatus("error", "Please select both start date and end date.");
+			return;
+		}
+		if (startDate > endDate) {
+			showStatus("error", "Start date must be on or before end date.");
+			return;
+		}
+		if (statuses.length === 0) {
+			showStatus("error", "Please select at least one payment status.");
+			return;
+		}
+
+		if (abortController) abortController.abort();
+		abortController = new AbortController();
+
+		const allOrders = [];
+		let cursor = null;
+		let pageNum = 0;
+		let metafieldTarget = "custom.shipping_distance";
+		const tzOffset = new Date().getTimezoneOffset();
+
+		exportBtn.disabled = true;
+		cancelBtn.style.display = "inline-flex";
+		progressBox.style.display = "block";
+
+		try {
+			while (true) {
+				pageNum += 1;
+				progressText.textContent =
+					"Fetching page " + pageNum + " from Shopify (" + allOrders.length + " orders loaded)...";
+
+				const params = new URLSearchParams({
+					start: startDate,
+					end: endDate,
+					statuses: statuses.join(","),
+					tzOffset: String(tzOffset)
+				});
+				if (cursor) params.set("cursor", cursor);
+
+				const res = await fetch("/api/distance-calculation/export-page?" + params.toString(), {
+					signal: abortController.signal
+				});
+				const data = await res.json();
+				if (!res.ok) {
+					throw new Error(data.error || "Request failed with HTTP " + res.status);
+				}
+
+				if (data.metafieldTarget) metafieldTarget = data.metafieldTarget;
+				if (Array.isArray(data.orders) && data.orders.length > 0) {
+					allOrders.push(...data.orders);
+				}
+
+				progressText.textContent =
+					"Loaded " + allOrders.length + " matching orders (page " + pageNum + ")...";
+
+				if (!data.hasNextPage || !data.endCursor) {
+					break;
+				}
+				cursor = data.endCursor;
+			}
+
+			if (allOrders.length === 0) {
+				showStatus("warn", "No orders matched the selected date range and payment statuses.");
+			} else {
+				const withDistance = allOrders.filter((o) => String(o.distanceValue || "").trim() !== "").length;
+				downloadCsv(allOrders, metafieldTarget, startDate, endDate);
+				showStatus(
+					"success",
+					"Exported " +
+						allOrders.length +
+						" orders to CSV (" +
+						withDistance +
+						" with " +
+						metafieldTarget +
+						" populated)."
+				);
+			}
+		} catch (err) {
+			if (err && err.name === "AbortError") {
+				showStatus("warn", "CSV export was cancelled.");
+			} else {
+				showStatus("error", err instanceof Error ? err.message : String(err));
+			}
+		} finally {
+			exportBtn.disabled = false;
+			cancelBtn.style.display = "none";
+			progressBox.style.display = "none";
+			abortController = null;
+		}
+	});
+})();
+`;
+
 export const DistanceSettingsPage: FC<DistanceSettingsPageProps> = ({
 	user,
 	settings,
+	appConfigured,
 	keyFingerprint,
 	webhookEndpointUrl,
 	webhooks,
@@ -28,6 +333,10 @@ export const DistanceSettingsPage: FC<DistanceSettingsPageProps> = ({
 	flashSuccess,
 	flashError,
 }) => {
+	const activeMetafieldLabel =
+		settings.metafield_namespace && settings.metafield_key
+			? `${settings.metafield_namespace}.${settings.metafield_key}`
+			: `${DEFAULT_DISTANCE_METAFIELD_NAMESPACE}.${DEFAULT_DISTANCE_METAFIELD_KEY}`;
 	const paidSub = webhooks.find(
 		(w) => w.topic === "ORDERS_PAID" && w.uri === webhookEndpointUrl
 	);
@@ -44,6 +353,7 @@ export const DistanceSettingsPage: FC<DistanceSettingsPageProps> = ({
 			flashSuccess={flashSuccess}
 			flashError={flashError}
 		>
+			<style dangerouslySetInnerHTML={{ __html: exportStyles }} />
 			<div class="page-header">
 				<div>
 					<h1 class="page-title">Distance Calculation</h1>
@@ -242,6 +552,119 @@ export const DistanceSettingsPage: FC<DistanceSettingsPageProps> = ({
 			</div>
 
 			<div class="card">
+				<h2 class="card-title">Export Orders with Distance (CSV)</h2>
+				<p class="card-desc">
+					Export orders in a date range with Order ID, net amount (excl. shipping &amp; tax,
+					after refunds), single-line shipping address, and{" "}
+					<span class="mono">{activeMetafieldLabel}</span>.
+				</p>
+
+				<div class="preset-row">
+					<button type="button" class="pill-btn" data-export-preset="7d">
+						Last 7 Days
+					</button>
+					<button type="button" class="pill-btn" data-export-preset="30d">
+						Last 30 Days
+					</button>
+					<button type="button" class="pill-btn" data-export-preset="this_month">
+						This Month
+					</button>
+					<button type="button" class="pill-btn" data-export-preset="last_month">
+						Last Month
+					</button>
+					<button type="button" class="pill-btn" data-export-preset="90d">
+						Last 90 Days
+					</button>
+				</div>
+
+				<form id="distance-export-form">
+					<div class="export-filter-grid">
+						<div class="form-group" style="margin-bottom:0;">
+							<label for="export_start_date">Start Date</label>
+							<input
+								id="export_start_date"
+								name="export_start_date"
+								type="date"
+								class="input"
+								required
+							/>
+						</div>
+						<div class="form-group" style="margin-bottom:0;">
+							<label for="export_end_date">End Date</label>
+							<input
+								id="export_end_date"
+								name="export_end_date"
+								type="date"
+								class="input"
+								required
+							/>
+						</div>
+					</div>
+
+					<div class="form-group">
+						<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+							<label style="margin:0;">Payment Status (Multi-Select)</label>
+							<div style="display:flex;gap:8px;">
+								<button type="button" id="export-select-all" class="pill-btn">
+									Select All
+								</button>
+								<button type="button" id="export-clear-all" class="pill-btn">
+									Clear
+								</button>
+							</div>
+						</div>
+						<div class="status-grid">
+							{FINANCIAL_STATUS_OPTIONS.map((opt) => (
+								<label class="status-chip" key={opt.value}>
+									<input
+										type="checkbox"
+										name="export_status"
+										value={opt.value}
+										checked={opt.value === "paid" || opt.value === "partially_refunded"}
+									/>
+									<span>{opt.label}</span>
+								</label>
+							))}
+						</div>
+					</div>
+
+					<div class="btn-row">
+						<button
+							type="submit"
+							id="distance-export-btn"
+							class="btn btn-primary"
+							disabled={!appConfigured}
+						>
+							Export CSV
+						</button>
+						<button
+							type="button"
+							id="distance-export-cancel"
+							class="btn btn-secondary"
+							style="display:none;"
+						>
+							Cancel
+						</button>
+					</div>
+				</form>
+
+				<div id="distance-export-progress" class="progress-box">
+					<div id="distance-export-progress-text" style="font-size:13.5px;font-weight:500;">
+						Loading orders...
+					</div>
+					<div class="progress-bar-track">
+						<div class="progress-bar-fill" />
+					</div>
+				</div>
+
+				<div
+					id="distance-export-status"
+					class="alert"
+					style="display:none;margin-top:14px;margin-bottom:0;"
+				/>
+			</div>
+
+			<div class="card">
 				<h2 class="card-title">Recent Execution Logs</h2>
 				<p class="card-desc">Latest 20 webhook &amp; manual distance calculation runs.</p>
 
@@ -296,6 +719,8 @@ export const DistanceSettingsPage: FC<DistanceSettingsPageProps> = ({
 					</div>
 				)}
 			</div>
+
+			<script dangerouslySetInnerHTML={{ __html: exportScript }} />
 		</Layout>
 	);
 };

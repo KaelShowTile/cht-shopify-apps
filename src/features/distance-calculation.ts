@@ -16,11 +16,20 @@ import {
 	normalizeLocationGid,
 	normalizeOrderGid,
 	setOrderSingleLineTextMetafield,
+	shopifyGraphQL,
 } from "../lib/shopify";
-import type { AppBindings, ShopifyOrderWebhookPayload } from "../types";
+import {
+	buildOrdersSearchQuery,
+	computeOrderNetSubtotalExTax,
+	type FinancialStatusValue,
+	type OrderReportGraphQLNode,
+} from "./order-source-report";
+import type { AppBindings, ShopifyAddress, ShopifyOrderWebhookPayload } from "../types";
 
 export const DISTANCE_SETTING_ID = "distance_calculation";
 export const DISTANCE_SECRET_KEYS = new Set(["google_maps_api_key"]);
+export const DEFAULT_DISTANCE_METAFIELD_NAMESPACE = "custom";
+export const DEFAULT_DISTANCE_METAFIELD_KEY = "shipping_distance";
 
 export interface DistanceSettingsData {
 	enabled: boolean;
@@ -257,4 +266,168 @@ export async function runManualOrderDistanceCalculation(
 		},
 		forceRecalculate: true,
 	});
+}
+
+export interface DistanceExportItem {
+	orderId: string;
+	orderName: string;
+	createdAt: string;
+	financialStatus: string;
+	netAmount: number;
+	currencyCode: string;
+	shippingAddress: string;
+	distanceValue: string;
+}
+
+export interface DistanceExportPageResponse {
+	orders: DistanceExportItem[];
+	hasNextPage: boolean;
+	endCursor: string | null;
+	metafieldTarget: string;
+	currencyCode: string;
+}
+
+interface DistanceExportGraphQLNode extends OrderReportGraphQLNode {
+	shippingAddress?: ShopifyAddress | null;
+	metafield?: {
+		value?: string | null;
+	} | null;
+}
+
+const DISTANCE_EXPORT_QUERY = `
+query FetchDistanceExportPage(
+	$first: Int!
+	$after: String
+	$query: String!
+	$mfNamespace: String!
+	$mfKey: String!
+) {
+	orders(first: $first, after: $after, query: $query, sortKey: CREATED_AT, reverse: true) {
+		nodes {
+			id
+			name
+			createdAt
+			displayFinancialStatus
+			taxesIncluded
+			currentSubtotalPriceSet {
+				shopMoney {
+					amount
+					currencyCode
+				}
+			}
+			currentShippingPriceSet {
+				shopMoney {
+					amount
+				}
+			}
+			currentTotalTaxSet {
+				shopMoney {
+					amount
+				}
+			}
+			shippingLines(first: 3) {
+				nodes {
+					taxLines {
+						rate
+					}
+				}
+			}
+			shippingAddress {
+				address1
+				address2
+				city
+				province
+				provinceCode
+				zip
+				country
+				countryCodeV2
+				formatted
+			}
+			metafield(namespace: $mfNamespace, key: $mfKey) {
+				value
+			}
+		}
+		pageInfo {
+			hasNextPage
+			endCursor
+		}
+	}
+}
+`;
+
+function extractNumericOrderId(gid: string): string {
+	const match = gid.match(/\/(\d+)$/);
+	return match ? match[1] : gid;
+}
+
+export async function fetchDistanceExportPage(
+	env: AppBindings,
+	params: {
+		startDate: string;
+		endDate: string;
+		statuses: FinancialStatusValue[];
+		tzOffsetMinutes?: number;
+		cursor?: string | null;
+		pageSize?: number;
+	}
+): Promise<DistanceExportPageResponse> {
+	if (params.statuses.length === 0) {
+		throw new Error("Please select at least one payment status.");
+	}
+
+	const settings = await getDistanceSettings(env);
+	const mfNamespace = settings.metafield_namespace || DEFAULT_DISTANCE_METAFIELD_NAMESPACE;
+	const mfKey = settings.metafield_key || DEFAULT_DISTANCE_METAFIELD_KEY;
+	const searchQuery = buildOrdersSearchQuery(params);
+	const allowedSet = new Set<string>(params.statuses);
+
+	const data = await shopifyGraphQL<{
+		orders: {
+			nodes: DistanceExportGraphQLNode[];
+			pageInfo: {
+				hasNextPage: boolean;
+				endCursor: string | null;
+			};
+		};
+	}>(env, DISTANCE_EXPORT_QUERY, {
+		first: Math.min(Math.max(params.pageSize || 50, 1), 100),
+		after: params.cursor || null,
+		query: searchQuery,
+		mfNamespace,
+		mfKey,
+	});
+
+	let currencyCode = "AUD";
+	const orders: DistanceExportItem[] = [];
+
+	for (const node of data.orders.nodes) {
+		const statusLower = (node.displayFinancialStatus || "").trim().toLowerCase();
+		if (statusLower && !allowedSet.has(statusLower)) {
+			continue;
+		}
+
+		const nodeCurrency = node.currentSubtotalPriceSet?.shopMoney?.currencyCode;
+		if (nodeCurrency) {
+			currencyCode = nodeCurrency;
+		}
+
+		orders.push({
+			orderId: extractNumericOrderId(node.id),
+			orderName: node.name,
+			createdAt: node.createdAt,
+			financialStatus: statusLower || "unknown",
+			netAmount: computeOrderNetSubtotalExTax(node),
+			currencyCode: nodeCurrency || currencyCode,
+			shippingAddress: formatShopifyAddress(node.shippingAddress),
+			distanceValue: node.metafield?.value ?? "",
+		});
+	}
+
+	return {
+		orders,
+		hasNextPage: data.orders.pageInfo.hasNextPage,
+		endCursor: data.orders.pageInfo.endCursor,
+		metafieldTarget: `${mfNamespace}.${mfKey}`,
+		currencyCode,
+	};
 }

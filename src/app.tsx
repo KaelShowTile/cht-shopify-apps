@@ -37,6 +37,7 @@ import {
 import {
 	DISTANCE_SECRET_KEYS,
 	DISTANCE_SETTING_ID,
+	fetchDistanceExportPage,
 	getDistanceSettings,
 	processOrderDistanceEvent,
 	runManualOrderDistanceCalculation,
@@ -362,10 +363,13 @@ app.get("/features/distance-calculation", async (c) => {
 	]);
 
 	const webhookEndpointUrl = `${getAppBaseUrl(c.req.raw, c.env)}/webhooks/shopify/orders`;
+	const appConfigured = Boolean(
+		appSettings.shop_domain && appSettings.client_id && appSettings.client_secret
+	);
 	let webhooks: WebhookSubscriptionInfo[] = [];
 	let webhookListError: string | undefined;
 
-	if (appSettings.shop_domain && appSettings.client_id && appSettings.client_secret) {
+	if (appConfigured) {
 		try {
 			webhooks = await listShopifyWebhookSubscriptions(c.env);
 		} catch (error) {
@@ -381,6 +385,7 @@ app.get("/features/distance-calculation", async (c) => {
 		<DistanceSettingsPage
 			user={user}
 			settings={distanceSettings}
+			appConfigured={appConfigured}
 			keyFingerprint={keyFingerprint}
 			webhookEndpointUrl={webhookEndpointUrl}
 			webhooks={webhooks}
@@ -516,6 +521,36 @@ app.post("/features/distance-calculation/test-order", async (c) => {
 	} catch (error) {
 		const msg = error instanceof Error ? error.message : String(error);
 		return c.redirect(redirectWithFlash("/features/distance-calculation", "error", msg));
+	}
+});
+
+app.get("/api/distance-calculation/export-page", async (c) => {
+	const startDate = (c.req.query("start") || "").trim();
+	const endDate = (c.req.query("end") || "").trim();
+	const rawStatuses = (c.req.query("statuses") || "").split(",");
+	const statuses = sanitizeFinancialStatuses(rawStatuses);
+	const cursor = c.req.query("cursor") || null;
+	const tzOffsetRaw = Number(c.req.query("tzOffset") || "0");
+
+	if (!startDate || !endDate) {
+		return c.json({ error: "start and end query parameters are required (YYYY-MM-DD)." }, 400);
+	}
+	if (statuses.length === 0) {
+		return c.json({ error: "Please select at least one valid payment status." }, 400);
+	}
+
+	try {
+		const page = await fetchDistanceExportPage(c.env, {
+			startDate,
+			endDate,
+			statuses,
+			tzOffsetMinutes: Number.isFinite(tzOffsetRaw) ? tzOffsetRaw : 0,
+			cursor,
+		});
+		return c.json(page);
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 500);
 	}
 });
 
