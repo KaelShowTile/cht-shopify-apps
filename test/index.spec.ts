@@ -19,6 +19,10 @@ import {
 	computeOrderNetSubtotalExTax,
 	type OrderReportPageResponse,
 } from "../src/features/order-source-report";
+import {
+	buildEditorColumns,
+	type SaveEditorBatchResult,
+} from "../src/features/product-variant-editor";
 import type { AppBindings } from "../src/types";
 
 const testEnv = env as AppBindings;
@@ -86,6 +90,7 @@ describe("CHT Shopify Apps Worker", () => {
 		expect(html).toContain("App Settings");
 		expect(html).toContain("Distance Calculation");
 		expect(html).toContain("Order Source Report");
+		expect(html).toContain("Product &amp; Variant Editor");
 	});
 
 	it("encrypts client_secret in D1 and preserves it when left blank on subsequent saves", async () => {
@@ -764,5 +769,286 @@ describe("CHT Shopify Apps Worker", () => {
 		const configuredData = (await configuredRes.json()) as DistanceExportPageResponse;
 		expect(configuredData.metafieldTarget).toBe("logistics.road_distance_m");
 		expect(seenVariables[1]).toEqual({ mfNamespace: "logistics", mfKey: "road_distance_m" });
+	});
+
+	it("merges shared Product & Variant metafield columns and enforces strict ownership guard on save", async () => {
+		// 1) Pure column merging logic
+		const merged = buildEditorColumns(
+			[
+				{
+					id: "p1",
+					name: "Material",
+					namespace: "custom",
+					key: "material",
+					fullKey: "custom.material",
+					type: "single_line_text_field",
+					ownerType: "PRODUCT",
+				},
+				{
+					id: "p2",
+					name: "Colour",
+					namespace: "custom",
+					key: "colour",
+					fullKey: "custom.colour",
+					type: "color",
+					ownerType: "PRODUCT",
+				},
+			],
+			[
+				{
+					id: "v1",
+					name: "Material",
+					namespace: "custom",
+					key: "material",
+					fullKey: "custom.material",
+					type: "single_line_text_field",
+					ownerType: "PRODUCTVARIANT",
+				},
+				{
+					id: "v2",
+					name: "Warehouse Bin",
+					namespace: "custom",
+					key: "bin",
+					fullKey: "custom.bin",
+					type: "single_line_text_field",
+					ownerType: "PRODUCTVARIANT",
+				},
+			],
+			["custom.material", "custom.colour"],
+			["custom.material", "custom.bin"]
+		);
+		expect(merged).toHaveLength(3);
+		expect(merged[0]).toMatchObject({ fullKey: "custom.material", hasProduct: true, hasVariant: true });
+		expect(merged[1]).toMatchObject({ fullKey: "custom.colour", hasProduct: true, hasVariant: false });
+		expect(merged[2]).toMatchObject({ fullKey: "custom.bin", hasProduct: false, hasVariant: true });
+
+		// 2) Full API flow: definitions filtering, selection persistence, products/variants fetch, and save-batch guard
+		await setSettings(
+			testEnv.DB,
+			APP_SETTING_ID,
+			{
+				shop_domain: "demo-store.myshopify.com",
+				client_id: "demo_client_id",
+				client_secret: "shpss_secret",
+				access_token: "shpca_valid_token",
+				access_token_expires_at: String(Date.now() + 3600_000),
+			},
+			APP_SECRET_KEYS,
+			testEnv.ENCRYPTION_KEY
+		);
+
+		const cookie = await makeAdminCookie();
+		let capturedVariantBulkVars: Record<string, unknown> | null = null;
+		let capturedMetafieldSets: Array<Record<string, unknown>> = [];
+		let capturedMetafieldDeletes: Array<Record<string, unknown>> = [];
+
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url !== "https://demo-store.myshopify.com/admin/api/2026-04/graphql.json") {
+				throw new Error(`Unexpected fetch: ${url}`);
+			}
+			const body = JSON.parse(String(init?.body || "{}")) as {
+				query: string;
+				variables?: Record<string, unknown>;
+			};
+
+			if (body.query.includes("GetMetafieldDefinitions")) {
+				const ownerType = body.variables?.ownerType;
+				if (ownerType === "PRODUCT") {
+					return Response.json({
+						data: {
+							metafieldDefinitions: {
+								nodes: [
+									{
+										id: "gid://shopify/MetafieldDefinition/1",
+										name: "Colour",
+										namespace: "custom",
+										key: "colour",
+										type: { name: "color" },
+									},
+									{
+										id: "gid://shopify/MetafieldDefinition/2",
+										name: "Gallery",
+										namespace: "custom",
+										key: "gallery",
+										type: { name: "list.file_reference" },
+									},
+								],
+								pageInfo: { hasNextPage: false, endCursor: null },
+							},
+						},
+					});
+				}
+				return Response.json({
+					data: {
+						metafieldDefinitions: {
+							nodes: [
+								{
+									id: "gid://shopify/MetafieldDefinition/3",
+									name: "Bin Code",
+									namespace: "custom",
+									key: "bin",
+									type: { name: "single_line_text_field" },
+								},
+							],
+							pageInfo: { hasNextPage: false, endCursor: null },
+						},
+					},
+				});
+			}
+
+			if (body.query.includes("BulkUpdateVariantsPriceSku")) {
+				capturedVariantBulkVars = body.variables || null;
+				return Response.json({
+					data: {
+						productVariantsBulkUpdate: {
+							productVariants: [{ id: "gid://shopify/ProductVariant/10", price: "29.95", sku: "NEW-SKU" }],
+							userErrors: [],
+						},
+					},
+				});
+			}
+
+			if (body.query.includes("BulkSetEditorMetafields")) {
+				capturedMetafieldSets = (body.variables?.metafields as Array<Record<string, unknown>>) || [];
+				return Response.json({
+					data: {
+						metafieldsSet: {
+							metafields: capturedMetafieldSets.map((m, idx) => ({
+								id: `gid://shopify/Metafield/${idx + 1}`,
+								namespace: m.namespace,
+								key: m.key,
+								value: m.value,
+							})),
+							userErrors: [],
+						},
+					},
+				});
+			}
+
+			if (body.query.includes("BulkDeleteEditorMetafields")) {
+				capturedMetafieldDeletes = (body.variables?.metafields as Array<Record<string, unknown>>) || [];
+				return Response.json({
+					data: {
+						metafieldsDelete: {
+							deletedMetafields: capturedMetafieldDeletes,
+							userErrors: [],
+						},
+					},
+				});
+			}
+
+			throw new Error(`Unexpected GraphQL query: ${body.query}`);
+		});
+
+		// Save selection & fetch definitions
+		const selRes = await callWorker(
+			new Request("https://app.example.com/api/product-variant-editor/selection", {
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					productKeys: ["custom.colour"],
+					variantKeys: ["custom.bin"],
+				}),
+			})
+		);
+		expect(selRes.status).toBe(200);
+
+		const defsRes = await callWorker(
+			new Request("https://app.example.com/api/product-variant-editor/definitions", {
+				headers: { Cookie: cookie },
+			})
+		);
+		expect(defsRes.status).toBe(200);
+		const defsData = (await defsRes.json()) as {
+			productDefs: Array<{ fullKey: string }>;
+			variantDefs: Array<{ fullKey: string }>;
+			skippedProductCount: number;
+			selectedProductKeys: string[];
+			selectedVariantKeys: string[];
+		};
+		expect(defsData.productDefs.map((d) => d.fullKey)).toEqual(["custom.colour"]);
+		expect(defsData.skippedProductCount).toBe(1); // list.file_reference filtered out
+		expect(defsData.variantDefs.map((d) => d.fullKey)).toEqual(["custom.bin"]);
+		expect(defsData.selectedProductKeys).toEqual(["custom.colour"]);
+		expect(defsData.selectedVariantKeys).toEqual(["custom.bin"]);
+
+		// Save batch: includes valid variant price/SKU, valid product colour, valid variant delete,
+		// AND a DISALLOWED attempt to write product-only `custom.colour` onto a Variant!
+		const saveRes = await callWorker(
+			new Request("https://app.example.com/api/product-variant-editor/save-batch", {
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					variantUpdates: [
+						{
+							productId: "gid://shopify/Product/1",
+							variantId: "gid://shopify/ProductVariant/10",
+							price: "29.95",
+							sku: "NEW-SKU",
+						},
+					],
+					metafieldSets: [
+						{
+							ownerId: "gid://shopify/Product/1",
+							ownerType: "PRODUCT",
+							namespace: "custom",
+							key: "colour",
+							value: "#ff0000",
+						},
+						{
+							// Disallowed! Variant does NOT own custom.colour
+							ownerId: "gid://shopify/ProductVariant/10",
+							ownerType: "PRODUCTVARIANT",
+							namespace: "custom",
+							key: "colour",
+							value: "#00ff00",
+						},
+					],
+					metafieldDeletes: [
+						{
+							ownerId: "gid://shopify/ProductVariant/10",
+							ownerType: "PRODUCTVARIANT",
+							namespace: "custom",
+							key: "bin",
+						},
+					],
+				}),
+			})
+		);
+		expect(saveRes.status).toBe(200);
+		const saveResult = (await saveRes.json()) as SaveEditorBatchResult;
+		expect(saveResult.errors).toEqual([]);
+		expect(saveResult.savedVariantCount).toBe(1);
+		expect(saveResult.savedMetafieldCount).toBe(1);
+		expect(saveResult.deletedMetafieldCount).toBe(1);
+		expect(saveResult.ignoredDisallowedCount).toBe(1);
+
+		expect(capturedVariantBulkVars).toEqual({
+			productId: "gid://shopify/Product/1",
+			variants: [
+				{
+					id: "gid://shopify/ProductVariant/10",
+					price: "29.95",
+					inventoryItem: { sku: "NEW-SKU" },
+				},
+			],
+		});
+		expect(capturedMetafieldSets).toEqual([
+			{
+				ownerId: "gid://shopify/Product/1",
+				namespace: "custom",
+				key: "colour",
+				type: "color",
+				value: "#ff0000",
+			},
+		]);
+		expect(capturedMetafieldDeletes).toEqual([
+			{
+				ownerId: "gid://shopify/ProductVariant/10",
+				namespace: "custom",
+				key: "bin",
+			},
+		]);
 	});
 });

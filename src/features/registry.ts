@@ -31,4 +31,14 @@ export const FEATURES: FeatureDefinition[] = [
 		icon: "pie",
 		accent: "#7c3aed",
 	},
+	{
+		id: "product_variant_editor",
+		title: "Product & Variant Editor",
+		subtitle: "Bulk Metafields",
+		description:
+			"Select product and variant metafields to bulk edit alongside SKU and price in a unified product-variant table.",
+		href: "/features/product-variant-editor",
+		icon: "table",
+		accent: "#d97706",
+	},
 ];

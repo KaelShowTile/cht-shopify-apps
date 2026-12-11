@@ -46,12 +46,22 @@ import {
 	fetchOrderSourceReportPage,
 	sanitizeFinancialStatuses,
 } from "./features/order-source-report";
+import {
+	fetchEditableMetafieldDefinitions,
+	fetchEditorProductsPage,
+	fetchEditorVariantsPage,
+	getEditorSelectionSettings,
+	saveEditorBatch,
+	saveEditorSelectionSettings,
+	type SaveEditorBatchPayload,
+} from "./features/product-variant-editor";
 import { FEATURES } from "./features/registry";
 import { LoginPage } from "./views/LoginPage";
 import { DashboardPage, type FeatureStatusSummary } from "./views/DashboardPage";
 import { AppSettingsPage } from "./views/AppSettingsPage";
 import { DistanceSettingsPage } from "./views/DistanceSettingsPage";
 import { OrderSourceReportPage } from "./views/OrderSourceReportPage";
+import { ProductVariantEditorPage } from "./views/ProductVariantEditorPage";
 import type { HonoAppEnv, ShopifyOrderWebhookPayload } from "./types";
 
 function redirectWithFlash(
@@ -247,6 +257,9 @@ app.get("/", async (c) => {
 				? { label: "Active", tone: "success" }
 				: { label: "Needs Setup", tone: "warn" },
 		order_source_report: appConfigured
+			? { label: "Ready", tone: "success" }
+			: { label: "Needs App Setup", tone: "warn" },
+		product_variant_editor: appConfigured
 			? { label: "Ready", tone: "success" }
 			: { label: "Needs App Setup", tone: "warn" },
 	};
@@ -595,6 +608,99 @@ app.get("/api/order-source-report/page", async (c) => {
 			cursor,
 		});
 		return c.json(page);
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 500);
+	}
+});
+
+// ---------- Feature 4: Product & Variant Editor ----------
+app.get("/features/product-variant-editor", async (c) => {
+	const user = c.get("user");
+	const appSettings = await getAppSettings(c.env);
+	const appConfigured = Boolean(
+		appSettings.shop_domain && appSettings.client_id && appSettings.client_secret
+	);
+
+	return c.html(
+		<ProductVariantEditorPage
+			user={user}
+			appConfigured={appConfigured}
+			shopDomain={appSettings.shop_domain}
+		/>
+	);
+});
+
+app.get("/api/product-variant-editor/definitions", async (c) => {
+	try {
+		const [defs, saved] = await Promise.all([
+			fetchEditableMetafieldDefinitions(c.env),
+			getEditorSelectionSettings(c.env),
+		]);
+		return c.json({
+			...defs,
+			selectedProductKeys: saved.productKeys,
+			selectedVariantKeys: saved.variantKeys,
+		});
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 500);
+	}
+});
+
+app.post("/api/product-variant-editor/selection", async (c) => {
+	try {
+		const body = (await c.req.json()) as {
+			productKeys?: unknown;
+			variantKeys?: unknown;
+		};
+		const productKeys = Array.isArray(body.productKeys)
+			? body.productKeys.map((k) => String(k || ""))
+			: [];
+		const variantKeys = Array.isArray(body.variantKeys)
+			? body.variantKeys.map((k) => String(k || ""))
+			: [];
+		const saved = await saveEditorSelectionSettings(c.env, productKeys, variantKeys);
+		return c.json({ ok: true, ...saved });
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 400);
+	}
+});
+
+app.get("/api/product-variant-editor/products-page", async (c) => {
+	const rawKeys = (c.req.query("keys") || "").trim();
+	const keys = rawKeys ? rawKeys.split(",").filter(Boolean) : [];
+	const cursor = c.req.query("cursor") || null;
+
+	try {
+		const page = await fetchEditorProductsPage(c.env, keys, cursor);
+		return c.json(page);
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 500);
+	}
+});
+
+app.get("/api/product-variant-editor/variants-page", async (c) => {
+	const rawKeys = (c.req.query("keys") || "").trim();
+	const keys = rawKeys ? rawKeys.split(",").filter(Boolean) : [];
+	const cursor = c.req.query("cursor") || null;
+
+	try {
+		const page = await fetchEditorVariantsPage(c.env, keys, cursor);
+		return c.json(page);
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return c.json({ error: msg }, 500);
+	}
+});
+
+app.post("/api/product-variant-editor/save-batch", async (c) => {
+	try {
+		const payload = (await c.req.json()) as SaveEditorBatchPayload;
+		const result = await saveEditorBatch(c.env, payload);
+		return c.json(result);
 	} catch (error) {
 		const msg = error instanceof Error ? error.message : String(error);
 		return c.json({ error: msg }, 500);
